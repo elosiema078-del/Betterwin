@@ -1,0 +1,143 @@
+name: Safety test
+
+# Runs on GitHub's own Windows machine, not on ours. It downloads the public release, installs it, runs it,
+# writes down what changed in Windows and what it connected to, and uninstalls it. Anyone can fork this and run it again.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to test (empty = newest)
+        required: false
+  release:
+    types: [published]
+  push:
+    paths: ['.github/workflows/safety-test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: 1. Download the public release and compare its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          $rel = if ($env:TAG) { gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:TAG" } else { gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" }
+          $rel = $rel | ConvertFrom-Json
+          New-Item -ItemType Directory C:\t | Out-Null
+          "# BetterWin $($rel.tag_name) · safety test on a GitHub machine`n" | Out-File C:\t\s.md
+          "Installer and portable, exactly as published. Every number below is from this run, the full log is in the steps above.`n`n| File | SHA-256 | Same as published |`n|---|---|---|" | Out-File C:\t\s.md -Append
+          foreach ($a in $rel.assets | Where-Object name -like '*.exe') {
+            Invoke-WebRequest $a.browser_download_url -OutFile "C:\t\$($a.name)"
+            $h = (Get-FileHash "C:\t\$($a.name)").Hash.ToLower(); $ok = $a.digest -eq "sha256:$h"
+            "$($a.name) $h same as published: $ok"
+            "| $($a.name) | ``$h`` | $(if ($ok) {'✅ yes'} else {'❌ NO'}) |" | Out-File C:\t\s.md -Append
+            if (-not $ok) { throw 'checksum mismatch' }
+          }
+
+      - name: 2. Scan both files with Microsoft Defender (fresh signatures)
+        run: |
+          $mp = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe","$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -EA 0 | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          & $mp -SignatureUpdate | Out-Host
+          "Signatures: $((Get-MpComputerStatus -EA 0).AntivirusSignatureVersion)"
+          "`n## Microsoft Defender`n" | Out-File C:\t\s.md -Append
+          foreach ($f in Get-ChildItem C:\t\*.exe) {
+            $o = & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation 2>&1; $c = $LASTEXITCODE; $o | Out-Host
+            $r = if ($c -eq 0 -and "$o" -match 'found no threats') { '✅ found no threats' } elseif ($c -eq 2 -or "$o" -match 'found [1-9]') { '❌ THREAT FOUND' } else { "⚠️ the scan didn't run (code $c)" }
+            "- $($f.Name): **$r**" | Out-File C:\t\s.md -Append
+          }
+
+      - name: 3. Write down the state of Windows before
+        run: |
+          @'
+          function Snap {
+            $s = [ordered]@{}
+            $s.Services = @(Get-CimInstance Win32_Service | ForEach-Object { "$($_.Name) | $($_.PathName)" })
+            $s.Drivers = @(Get-CimInstance Win32_SystemDriver | ForEach-Object { "$($_.Name) | $($_.PathName)" })
+            $s.'Scheduled tasks' = @(Get-ScheduledTask | ForEach-Object { "$($_.TaskPath)$($_.TaskName)" })
+            $s.'Start with Windows' = @(foreach ($k in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run','HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce','HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce') { $q = Get-Item $k -EA 0; foreach ($p in $q.Property) { "$k | $p = $($q.GetValue($p))" } })
+            $s.'Firewall rules' = @(Get-NetFirewallRule | ForEach-Object { $_.Name })
+            $s.'Defender exceptions' = @($m = Get-MpPreference -EA 0; @($m.ExclusionPath) + @($m.ExclusionProcess) + @($m.ExclusionExtension) | Where-Object { $_ })
+            $s.'Trusted certificates' = @(Get-ChildItem Cert:\LocalMachine\Root, Cert:\CurrentUser\Root | ForEach-Object { $_.Thumbprint })
+            $s.'hosts file' = @((Get-FileHash "$env:windir\System32\drivers\etc\hosts").Hash)
+            $s.'Proxy and DNS' = @("$((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyEnable)") + @(Get-DnsClientServerAddress | ForEach-Object { "$($_.InterfaceAlias) $($_.ServerAddresses -join ',')" })
+            $s.'New files in System32' = @(Get-ChildItem "$env:windir\System32" -File -EA 0 | ForEach-Object Name)
+            $s
+          }
+          '@ | Out-File C:\t\snap.ps1
+          . C:\t\snap.ps1; $b = Snap; $b | ConvertTo-Json -Depth 4 | Out-File C:\t\before.json
+          $b.Keys | ForEach-Object { "$_ : $($b[$_].Count)" }
+
+      - name: 4. Install and run it for 5 minutes, watching every connection
+        run: |
+          $setup = Get-ChildItem C:\t\BetterWinSetup-*.exe | Select-Object -First 1
+          Start-Process $setup.FullName '/S' -Wait; Start-Sleep 3
+          $i = "$env:LOCALAPPDATA\Programs\BetterWin"; "Installed: $(Test-Path "$i\BetterWin.exe"), $((Get-ChildItem $i -Recurse -File).Count) files"
+          Start-Process "$i\BetterWin.exe"
+          $seen = @{}; $names = @{}; $listen = 0; $n = 0; $end = (Get-Date).AddMinutes(5)
+          while ((Get-Date) -lt $end) {
+            $ps = @(Get-Process | Where-Object { $_.Path -like "$i\*" }); foreach ($p in $ps) { $names[$p.Name] = 1 }
+            foreach ($c in Get-NetTCPConnection -EA 0 | Where-Object { $_.OwningProcess -in $ps.Id }) { if ($c.State -eq 'Listen') { $listen++ } elseif ($c.RemoteAddress -notin '0.0.0.0','::','127.0.0.1','::1') { $seen["$($c.RemoteAddress):$($c.RemotePort)"] = 1 + $seen["$($c.RemoteAddress):$($c.RemotePort)"] } }
+            $n++; Start-Sleep -Milliseconds 700
+          }
+          $dns = @(Get-DnsClientCache -EA 0 | Where-Object Data)
+          $rows = foreach ($a in $seen.Keys) { $ip = $a -replace ':\d+$'; $h = @($dns | Where-Object Data -eq $ip | ForEach-Object Entry | Select-Object -Unique) -join ', '; if (-not $h) { $h = (Resolve-DnsName $ip -EA 0 | Select-Object -First 1).NameHost }; "- ``$a`` $h" }
+          "Processes: $($names.Keys -join ', ')"; "Checks: $n"; "Ports open for others: $listen"; "Connections: $($seen.Count)"; $rows
+          "`n## Network, 5 minutes, $n checks`n`nRunning: $($names.Keys -join ', ')  `nPorts open for others: **$listen**  `nAddresses it connected to: **$($seen.Count)**`n" | Out-File C:\t\s.md -Append
+          $rows | Out-File C:\t\s.md -Append
+
+      - name: 5. What changed in Windows
+        run: |
+          . C:\t\snap.ps1; $a = Snap; $b = Get-Content C:\t\before.json -Raw | ConvertFrom-Json
+          "`n## What changed in Windows`n`n| | Added by the time BetterWin was running | About BetterWin |`n|---|---|---|" | Out-File C:\t\s.md -Append
+          foreach ($k in $a.Keys) {
+            $new = @($a[$k] | Where-Object { $_ -notin @($b.$k) }); $ours = @($new | Where-Object { $_ -match 'betterwin|orchard' })
+            "== $k : $($new.Count) new"; $new
+            "| $k | $($new.Count) | $(if ($ours) { ($ours | ForEach-Object { '`' + ($_ -replace '\|','·') + '`' }) -join '<br>' } else { '0' }) |" | Out-File C:\t\s.md -Append
+          }
+          "`nWindows adds things of its own while it runs, so the last column is what matters. The full list of new items is in the log of step 5.`n" | Out-File C:\t\s.md -Append
+
+      - name: 6. Search the installed program for functions malware needs
+        run: |
+          $i = "$env:LOCALAPPDATA\Programs\BetterWin"
+          $words = 'WriteProcessMemory','CreateRemoteThread','VirtualAllocEx','QueueUserAPC','SetThreadContext','ReadProcessMemory','CryptUnprotectData','CredRead','CredEnumerate','CreateService','NtLoadDriver','URLDownloadToFile','CryptEncrypt','MiniDumpWriteDump','DisableRealtimeMonitoring','Login Data','key4.db','xmrig','stratum+tcp'
+          $own = @(Get-Item "$i\resources\native\BetterWinNative.dll") + @(Get-ChildItem "$i\resources\app.asar.unpacked\src\main\native" -File -EA 0 | Where-Object Extension -in '.dll','.exe')
+          "`n## Our own programs, searched for what malware needs`n`n| File | Hits for $($words.Count) functions | Web addresses inside |`n|---|---|---|" | Out-File C:\t\s.md -Append
+          foreach ($f in $own) {
+            $b = [IO.File]::ReadAllBytes($f.FullName); $t = [Text.Encoding]::ASCII.GetString($b) + [Text.Encoding]::Unicode.GetString($b) + [Text.Encoding]::Unicode.GetString($b, 1, $b.Length - 1)
+            $hit = @($words | Where-Object { $t.Contains($_) }); $url = @([regex]::Matches($t, 'https?://[A-Za-z0-9./_-]{4,80}') | ForEach-Object Value | Sort-Object -Unique)
+            "$($f.Name): hits $($hit.Count) $($hit -join ', ')"; $url
+            "| $($f.Name) | $(if ($hit) { '⚠️ ' + ($hit -join ', ') } else { '✅ 0' }) | $(if ($url) { $url -join '<br>' } else { 'none' }) |" | Out-File C:\t\s.md -Append
+          }
+          "`nThe other files are Electron, .NET and Skia, the same ones thousands of apps ship. Electron itself contains some of these names, because Chrome's sandbox uses them.`n" | Out-File C:\t\s.md -Append
+
+      - name: 7. Uninstall and look for leftovers
+        run: |
+          $i = "$env:LOCALAPPDATA\Programs\BetterWin"
+          Get-Process | Where-Object { $_.Path -like "$i\BetterWin.exe" -or $_.Name -like 'BetterWinHelper*' } | Stop-Process -Force -EA 0; Start-Sleep 2
+          Start-Process "$i\Uninstall BetterWin.exe" '/currentuser /S' -Wait; Start-Sleep 25
+          . C:\t\snap.ps1; $a = Snap; $left = @(foreach ($k in $a.Keys) { $a[$k] | Where-Object { $_ -match 'betterwin|orchard' } | ForEach-Object { "$k : $_" } })
+          $files = @(Get-ChildItem $i -Recurse -File -EA 0).Count; $proc = @(Get-Process | Where-Object { $_.Name -like 'BetterWin*' }).Count; $data = Test-Path "$env:APPDATA\BetterWin"
+          "program files left: $files"; "processes left: $proc"; "entries left: $($left.Count)"; $left; "settings folder kept: $data"
+          "`n## After uninstalling`n`n- program files left: **$files**`n- processes left: **$proc**`n- autostart, services, tasks left: **$($left.Count)**`n- your settings in AppData\BetterWin: $(if ($data) { 'kept, delete the folder if you want' } else { 'none' })`n" | Out-File C:\t\s.md -Append
+
+      - name: Report
+        if: always()
+        run: |
+          Get-Content C:\t\s.md | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          Get-Content C:\t\s.md
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: safety-report
+          path: |
+            C:\t\s.md
+            C:\t\before.json
