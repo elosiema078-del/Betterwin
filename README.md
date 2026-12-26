@@ -22,20 +22,24 @@
 - **Control Center, Alt+Tab, desktop menu, Do Not Disturb** — all redesigned
 
 ## 📥 Download
-Get **BetterWinSetup.exe** from the [latest release](https://github.com/elosiema078-del/Betterwin/releases/latest).
-BetterWin updates itself — you only install it once.
+Get **BetterWinSetup.exe** from the [latest release](https://github.com/elosiema078-del/Betterwin/releases/latest). BetterWin updates itself — you only install it once.
 
-## 🔑 Licence
-BetterWin needs a licence key. Buy one on our **Discord** — the key arrives in your DMs within minutes.
+## 🔑 Price
+Try it free, then pay once. No subscription.
 
-| Plan | Price |
+| | Price |
 |---|---|
-| Beta · 14 days | 5 zł |
-| Beta · 30 days | 10 zł |
-| Lifetime Beta | 15 zł |
+| 🎁 Free trial · 14 days | **$0** |
+| 💎 **Lifetime access** | **$3.75** / 15 zł |
+
+Get your key on our [Discord](https://discord.gg/betterwin).
+
+## 🛡️ Is it safe?
+- Version 1.4.0: **0 of 59 antivirus engines** flagged the installer — [open the VirusTotal report](https://www.virustotal.com/gui/file/e486997a7c64b1fc439b5f2dd64dbc577c772c4b59773fbb4f81cd04e0b41199)
+- The app isn't code-signed yet, so Windows may show a warning: *More info → Run anyway*
 
 ## 💬 Support
-Questions, bugs or ideas? Join the **BetterWin Discord** or use *Settings › Report a Bug* in the app.
+Questions, bugs or ideas? Join the [BetterWin Discord](https://discord.gg/betterwin) or use *Settings › Report a Bug* in the app.
 
 ---
 <p align="center">© 2026 BetterWin · This repository contains release builds only.</p>
